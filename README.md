@@ -434,6 +434,155 @@ The starting app may differ, but the alternating pattern is what matters. This i
 for i in 1 2 3 4; do curl -sI http://localhost | grep -E "HTTP|X-Served-By"; done
 ```
 You should see X-Served-By: 127.0.0.1:8080 and 127.0.0.1:8081 alternating, each with HTTP/1.1 200 OK. That's the load balancer's evidence trail.
-## 5. Round-robin test with curl
-## 6. Custom 404 page
-## 7. Verification (services, ports, configs)
+
+## 5. Custom 404 page
+Why? A 404 means "page not found". By default the visitor sees a plain, ugly "404 Not Found" message. A custom page looks professional and can guide people back to the site.
+
+We'll set it up on the load balancer, since that's the front door every visitor goes through. Whichever backend says "not found", the visitor sees your page. Nginx needs proxy_intercept_errors on to do this. Without it, it passes the backend's own plain 404 straight through.
+
+###Step 1: Create the 404 page (Windows)
+
+In D:\lab6-web-deployment, create a folder errors with errors/404.html:
+``` html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>404 - Page Not Found</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      background: #eef2f7;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      height: 100vh;
+      margin: 0;
+    }
+    .card {
+      background: white;
+      padding: 40px 60px;
+      border-radius: 12px;
+      text-align: center;
+      border-top: 8px solid #34495e;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+    }
+    h1 { font-size: 64px; margin: 0; color: #34495e; }
+    a { color: #2980b9; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>404</h1>
+    <p>Oops! The page you are looking for does not exist.</p>
+    <p><a href="/">Go back to the home page</a></p>
+  </div>
+</body>
+</html>
+```
+
+### Step 2: Update the load balancer config
+
+Open config/nginx-loadbalancer.conf and replace the whole file with this. It's the old one plus three new things (proxy_intercept_errors, error_page and the /404.html block):
+
+``` nginx
+upstream backend_apps {
+    server 127.0.0.1:8080;
+    server 127.0.0.1:8081;
+}
+
+server {
+    listen 80 default_server;
+    server_name _;
+
+    proxy_intercept_errors on;
+    error_page 404 /404.html;
+
+    location = /404.html {
+        root /var/www/errors;
+        internal;
+    }
+
+    location / {
+        proxy_pass http://backend_apps;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        add_header X-Served-By $upstream_addr always;
+    }
+}
+```
+- proxy_intercept_errors on means "if a backend returns an error, let Nginx handle it".
+- error_page 404 /404.html means "for a 404, show this page".
+- internal means visitors can't open /404.html directly. Only Nginx uses it for errors.
+
+Save and push:
+
+``` bash
+cd D:\lab6-web-deployment
+git add errors config
+git commit -m "Add custom 404 page and update load balancer"
+git push
+```
+
+### Step 3: Deploy it on the VM
+```powershell
+cd D:\Sanwor-Student\lab\Lab-6
+vagrant ssh
+```
+```bash
+cd ~/lab6-web-deployment
+git pull
+sudo mkdir -p /var/www/errors
+sudo cp errors/404.html /var/www/errors/
+sudo cp config/nginx-loadbalancer.conf /etc/nginx/sites-available/loadbalancer
+sudo nginx -t
+sudo systemctl reload nginx
+```
+The old sites-enabled shortcut still points to the same file, so you only need to copy the new version over it, then test and reload.
+
+### Step 4: Test the 404
+
+Ask for a page that doesn't exist:
+```bash
+curl -i http://localhost/something
+```
+
+You should see:
+
+HTTP/1.1 404 Not Found, so it's still a real 404 status.
+Your custom HTML underneath, with "Oops! The page you are looking for does not exist."
+
+And in the web browser as well we can see the 404 page we made:
+![404 page](images/404page.png)
+
+## 6. Verification (services, ports, configs)
+Services running and enabled at boot:
+
+```bash
+systemctl is-active apache2 nginx
+systemctl is-enabled apache2 nginx
+sudo systemctl status apache2 nginx --no-pager
+```
+
+Listening ports:
+```bash
+sudo ss -tlnp | grep -E ':80 |:8080|:8081'
+```
+You should see Nginx on 80 and 8081, and Apache on 8080.
+
+Configurations valid:
+```bash
+sudo apache2ctl configtest
+sudo nginx -t
+ls /etc/apache2/sites-enabled /etc/nginx/sites-enabled
+```
+Syntax OK for Apache, and syntax is ok plus test is successful for Nginx. The enabled lists should show app1.conf for Apache, and app2 and loadbalancer for Nginx. If default still appears for Nginx, remove it with sudo rm /etc/nginx/sites-enabled/default.
+
+Applications reachable on every port:
+```bash
+for p in 80 8080 8081; do echo -n "port $p -> "; curl -s -o /dev/null -w "%{http_code}\n" http://localhost:$p/; done
+```
+All three should say 200.
+![All OK](images/allOK.png)
